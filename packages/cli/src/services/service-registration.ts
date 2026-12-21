@@ -2,7 +2,7 @@ export * as ServiceRegistration from "./service-registration"
 
 import { Service, type Info } from "@opencode/client/effect/service"
 import path from "node:path"
-import { Effect, FileSystem, Schedule, Schema } from "effect"
+import { Duration, Effect, FileSystem, Schedule, Schema } from "effect"
 import { HttpServer } from "effect/http"
 import { NetAddress } from "effect/net"
 import { OPENCODE_VERSION } from "../version"
@@ -17,6 +17,7 @@ export const register = Effect.fnUntraced(function* (options: {
   readonly id: string
   readonly file: string
   readonly shutdown: Effect.Effect<void>
+  readonly checkInterval?: Duration.Input
 }) {
   const fs = yield* FileSystem.FileSystem
   const temp = options.file + "." + options.id + ".tmp"
@@ -36,7 +37,14 @@ export const register = Effect.fnUntraced(function* (options: {
     found.url === info.url &&
     found.pid === info.pid &&
     found.password === info.password
-  yield* fs.writeFileString(temp, encoded, { mode: 0o600 }).pipe(Effect.andThen(fs.rename(temp, options.file)))
+  yield* fs
+    .writeFileString(temp, encoded, { mode: 0o600 })
+    .pipe(
+      // Windows rename can fail with EPERM while a contender or test polls the registration file.
+      Effect.andThen(
+        fs.rename(temp, options.file).pipe(Effect.retry({ times: 20, schedule: Schedule.spaced("10 millis") })),
+      ),
+    )
   yield* current.pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("managed service registration check failed; shutting down", {
@@ -60,7 +68,7 @@ export const register = Effect.fnUntraced(function* (options: {
           }),
     ),
     Effect.filterOrFail(owns),
-    Effect.repeat(Schedule.spaced("5 seconds")),
+    Effect.repeat(Schedule.spaced(options.checkInterval ?? "5 seconds")),
     Effect.ignore,
     Effect.andThen(options.shutdown),
     Effect.forkScoped,

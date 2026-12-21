@@ -13,6 +13,7 @@ export interface TransportExecution<Frame> {
   readonly frames: Stream.Stream<Frame, AIError>
   readonly http?: HttpContext
   body?(frame: Frame): string | undefined
+  raw?(frame: Frame): unknown
   /** Optional successful-consumption acknowledgement. HTTP leaves this absent. */
   readonly complete?: Effect.Effect<void>
 }
@@ -35,7 +36,7 @@ export interface Transport<Body, Prepared, Frame> {
 export interface TransportPrepareInput<Body> {
   readonly body: Body
   readonly request: LLMRequest
-  readonly endpoint: Endpoint.Definition<Body>
+  readonly endpoint: Endpoint.Resolved<Body>
   readonly auth: Auth.Definition
   readonly encodeBody: (body: Body) => string
   readonly headers?: (input: { readonly request: LLMRequest }) => Record<string, string>
@@ -43,7 +44,7 @@ export interface TransportPrepareInput<Body> {
   readonly webSocket?: WebSocketChannelExecutor
 }
 
-export * as HttpTransport from "./http.js"
+export { HttpTransport } from "./http.js"
 export type { HttpHandler, HttpMiddleware } from "../executor.js"
 export type {
   ChannelCheckpoint,
@@ -54,5 +55,5 @@ export type {
   WebSocketChannelExecution,
   WebSocketChannelExecutor,
 } from "./websocket-channel.js"
-export type { WebSocketConnection, WebSocketConnector, WebSocketRequest } from "./websocket.js"
+export type { Channel, Connector, Handshake } from "./websocket.js"
 export { WebSocketTransport } from "./websocket.js"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
 import { $ } from "bun"
+import { createHash } from "node:crypto"
 import { mkdir, rm } from "fs/promises"
 import path from "path"
 import { Script } from "@opencode/script"
@@ -12,7 +13,9 @@ import { discoverPluginRuntimeSpecifiers, pluginRuntimeLoaderCode } from "@openc
 import { buildAppArchive } from "./app-assets"
 import { verifyArtifact, verifySimulationGraph } from "./verify-artifact"
 import { resolveOpencodePty } from "./opencode-pty"
+import { resolveRipgrep } from "./ripgrep"
 import { NativeArch } from "../../../script/native-arch"
+import { bundledModelsSnapshot, modelsSnapshotPlugin } from "../../core/script/models-snapshot"
 
 const dir = path.resolve(import.meta.dirname, "..")
 const binary = "opencode"
@@ -27,12 +30,15 @@ await rm(outdir, { recursive: true, force: true })
 
 const singleFlag = process.argv.includes("--single")
 const baselineFlag = process.argv.includes("--baseline")
-const requestedTarget = process.argv.find((arg) => arg.startsWith("--target="))?.slice("--target=".length)
+const requestedTarget = process.env.OPENCODE_TARGET
 const skipInstall = process.argv.includes("--skip-install")
 const skipWebUi = process.argv.includes("--skip-web-ui")
+// For builds without network access that put their own rg on PATH, such as Nix.
+const skipRipgrep = process.argv.includes("--skip-ripgrep")
 const solidPlugin = createSolidTransformPlugin()
 const highlights = Script.preview ? undefined : embed(process.env.OPENCODE_RELEASE_NOTES)
 const releaseAssets = new Map<string, Promise<Map<string, string>>>()
+const modelsSnapshot = modelsSnapshotPlugin(await bundledModelsSnapshot())
 
 const allTargets: {
   os: string
@@ -56,21 +62,22 @@ const allTargets: {
 
 const targets =
   requestedTarget !== undefined
-    ? allTargets.filter((item) => targetName(item) === requestedTarget)
+    ? allTargets.filter((item) => targetName(item) === `${binary}-${requestedTarget}`)
     : singleFlag
       ? allTargets.filter((item) => {
           if (item.os !== process.platform || item.arch !== process.arch) return false
-          if (item.avx2 === false) return baselineFlag
-          return item.abi === undefined
+          if (item.abi !== undefined) return false
+          if (item.arch === "arm64") return true
+          return baselineFlag ? item.avx2 === false : item.avx2 !== false
         })
       : allTargets
 if (!targets.length) throw new Error(`Unknown build target: ${requestedTarget}`)
 
 // Bun 1.4.4 skips native packages for the other libc by default, but the musl targets need them.
 if (!skipInstall)
-  await $`bun install --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]} @opencode-ai/pty@${pkg.dependencies["@opencode-ai/pty"]}`
+  await $`bun install --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]} @opencode/pty@${pkg.dependencies["@opencode/pty"]}`
 const appArchive = path.join(dir, ".cache", "bun-app-archive.bin")
-await Bun.write(appArchive, await buildAppArchive(Script.channel, { skipBuild: skipWebUi }))
+await Bun.write(appArchive, await buildAppArchive(Script.channel, Script.version, { skipBuild: skipWebUi }))
 const appAssetsPlugin: BunPlugin = {
   name: "opencode-app-assets",
   setup(build) {
@@ -111,6 +118,18 @@ const pluginRuntimePlugin: BunPlugin = {
     }))
   },
 }
+// Bun drops `export * from "ws"` in this sideEffects-free module, leaving NodeWS.WebSocketServer undefined and
+// failing every WebSocket upgrade in the compiled binary. Bun's built-in ws has no PerMessageDeflate.
+const wsReexportPlugin: BunPlugin = {
+  name: "ws-named-reexports",
+  setup(build) {
+    build.onLoad({ filter: /platform-node-shared[/\\]dist[/\\]NodeWS\.js$/ }, () => ({
+      contents:
+        'export { createWebSocketStream, extension, Receiver, Sender, subprotocol, WebSocket, WebSocketServer } from "ws"',
+      loader: "js",
+    }))
+  },
+}
 
 for (const item of targets) {
   const opencodePty = await resolveOpencodePty({
@@ -126,6 +145,19 @@ for (const item of targets) {
         contents: opencodePty
           ? `import file from ${JSON.stringify(opencodePty.source)} with { type: "file" }
 export default { path: file, version: ${JSON.stringify(opencodePty.version)}, sha256: ${JSON.stringify(opencodePty.sha256)} }`
+          : "export default undefined",
+      }))
+    },
+  }
+  const ripgrep = skipRipgrep ? undefined : await resolveRipgrep(item)
+  const ripgrepPlugin: BunPlugin = {
+    name: "ripgrep-binary",
+    setup(build) {
+      build.onLoad({ filter: /ripgrep[/\\]bundled\.ts$/ }, () => ({
+        loader: "js",
+        contents: ripgrep
+          ? `import file from ${JSON.stringify(ripgrep.path.replaceAll("\\", "/"))} with { type: "file" }
+export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
           : "export default undefined",
       }))
     },
@@ -150,20 +182,39 @@ export default { path: file, version: ${JSON.stringify(opencodePty.version)}, sh
       }))
     },
   }
+  // The machine link's Iroh binding: this target's native package is embedded, and a target with none (Intel Macs)
+  // gets `undefined`, which the server takes as Iroh being unavailable.
+  const irohPackage =
+    item.os === "darwin" && item.arch === "x64"
+      ? undefined
+      : `@number0/iroh-${item.os}-${item.arch}${item.os === "linux" ? `-${item.abi === "musl" ? "musl" : "gnu"}` : item.os === "win32" ? "-msvc" : ""}`
+  const irohBindingPlugin: BunPlugin = {
+    name: "iroh-binding",
+    setup(build) {
+      build.onLoad({ filter: /machine[/\\]iroh-binding\.ts$/ }, () => ({
+        contents: `export default async () => ${irohPackage ? `require(${JSON.stringify(irohPackage)})` : "undefined"}`,
+        loader: "js",
+      }))
+    },
+  }
   const target = targetName(item)
   const name = target.replace(binary, "cli")
   const executablePath = await compileExecutable(item)
   console.log(`building ${name}`)
   const result = await Bun.build({
-    entrypoints: ["./src/index.ts"],
+    entrypoints: ["./src/index.ts", "./src/photon-worker.ts", "./src/claude-folder-worker.ts"],
     tsconfig: "./tsconfig.json",
     plugins: [
       appAssetsPlugin,
       solidPlugin,
       parcelWatcherPlugin,
+      irohBindingPlugin,
       opencodePtyPlugin,
+      ripgrepPlugin,
       pluginRuntimePlugin,
+      wsReexportPlugin,
       simulationGraphPlugin,
+      modelsSnapshot,
     ],
     external: ["node-gyp"],
     format: "esm",
@@ -206,7 +257,13 @@ export default { path: file, version: ${JSON.stringify(opencodePty.version)}, sh
     process.exit(1)
   }
   verifySimulationGraph(simulationInputs)
-  await NativeArch.verify(path.join(outdir, name, "bin", item.os === "win32" ? `${binary}.exe` : binary), item.arch)
+  const executableName = item.os === "win32" ? `${binary}.exe` : binary
+  const binDir = path.join(outdir, name, "bin")
+  // Bun writes external chunk *.map files alongside the compiled binary when splitting + sourcemap are enabled on dev.
+  for (const file of new Bun.Glob("*.map").scanSync({ cwd: binDir })) {
+    await rm(path.join(binDir, file), { force: true })
+  }
+  await NativeArch.verify(path.join(binDir, executableName), item.arch)
 
   await Bun.write(
     path.join(outdir, name, "package.json"),
@@ -218,6 +275,7 @@ export default { path: file, version: ${JSON.stringify(opencodePty.version)}, sh
         repository: { type: "git", url: "git+https://github.com/anomalyco/opencode.git" },
         os: [item.os],
         cpu: [item.arch],
+        files: [`bin/${executableName}`],
       },
       null,
       2,
@@ -249,16 +307,31 @@ async function compileExecutable(item: (typeof allTargets)[number]) {
   const assets = await compileReleaseAssets(release)
   const url = assets.get(`${name}.zip`)
   if (!url) throw new Error(`Bun release ${release} does not include ${name}.zip`)
+  const sumsUrl = assets.get("SHASUMS256.txt")
+  if (!sumsUrl) throw new Error(`Bun release ${release} does not include SHASUMS256.txt`)
   const token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN
-  const response = await fetch(url, {
-    headers: { Accept: "application/octet-stream", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-  })
+  const headers = { Accept: "application/octet-stream", ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+  const [response, sums] = await Promise.all([fetch(url, { headers }), fetch(sumsUrl, { headers })])
   if (!response.ok) throw new Error(`Failed to download ${name} from Bun release ${release}: ${response.status}`)
+  if (!sums.ok) throw new Error(`Failed to download Bun release ${release} checksums: ${sums.status}`)
+  const expected = (await sums.text())
+    .split("\n")
+    .find((line) => line.trimEnd().endsWith(`  ${name}.zip`))
+    ?.split(/\s+/)[0]
+  if (!expected) throw new Error(`Missing checksum for ${name}.zip in Bun release ${release}`)
   // Stream to disk instead of `Bun.write(archive, response)`: passing the Response object
   // hangs forever if it gets GC'd mid-download (https://github.com/oven-sh/bun/issues/40278).
+  const hash = createHash("sha256")
   const sink = Bun.file(archive).writer()
-  for await (const chunk of response.body!) await sink.write(chunk)
+  for await (const chunk of response.body!) {
+    hash.update(chunk)
+    await sink.write(chunk)
+  }
   await sink.end()
+  if (hash.digest("hex") !== expected) {
+    await rm(archive)
+    throw new Error(`Checksum mismatch for ${name}.zip in Bun release ${release}`)
+  }
   await $`unzip -oq ${archive} -d ${cache}`
   await rm(archive)
   return executable
@@ -267,7 +340,11 @@ async function compileExecutable(item: (typeof allTargets)[number]) {
 function compileReleaseAssets(release: string) {
   const existing = releaseAssets.get(release)
   if (existing) return existing
-  const pending = fetch(`https://api.github.com/repos/oven-sh/bun/releases/tags/${release}?cache=${Date.now()}`)
+  const token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN
+  // Beta builds each CLI in its own job; authenticated requests avoid the per-IP limit on shared runners.
+  const pending = fetch(`https://api.github.com/repos/oven-sh/bun/releases/tags/${release}?cache=${Date.now()}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
     .then(async (response) => {
       if (!response.ok) throw new Error(`Failed to resolve Bun release ${release}: ${response.status}`)
       const data: unknown = await response.json()

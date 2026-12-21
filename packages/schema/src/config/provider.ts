@@ -1,32 +1,20 @@
 export * as ConfigProvider from "./provider.js"
 
-import { Schema } from "effect"
+import { Schema, Struct } from "effect"
 import { Money } from "../money.js"
-import { Capabilities, Compatibility, Family, ID, VariantID } from "../model.js"
+import { Capabilities, Compatibility, Family, ID, Model, Realtime, Type, VariantID } from "../model.js"
 import { ProviderCompatibility } from "../model-compatibility.js"
 import { Provider } from "../provider.js"
 import { optional } from "../schema.js"
 
-export const Settings = Schema.StructWithRest(
-  Schema.Struct({
-    timeout: Schema.Union([Schema.Finite, Schema.Literal(false)]).pipe(optional),
-    headerTimeout: Schema.Union([Schema.Finite, Schema.Literal(false)]).pipe(optional),
-    chunkTimeout: Schema.Union([Schema.Finite, Schema.Literal(false)]).pipe(optional),
-    compaction: Provider.Compaction.pipe(optional),
-    transport: Provider.Transport.pipe(optional),
-    encoding: Provider.Encoding.pipe(optional),
-  }),
-  [Schema.Record(Schema.String, Schema.UndefinedOr(Schema.Json))],
-).annotate({ identifier: "Config.Provider.Settings" })
+export const Settings = Schema.StructWithRest(Schema.Struct(Provider.Settings.schema.fields), [
+  Schema.Record(Schema.String, Schema.UndefinedOr(Schema.Json)),
+]).annotate({ identifier: "Config.Provider.Settings" })
 export type Settings = typeof Settings.Type
 
-export const ModelSettings = Schema.StructWithRest(
-  Schema.Struct({
-    compaction: Provider.Compaction.pipe(optional),
-    encoding: Provider.Encoding.pipe(optional),
-  }),
-  [Schema.Record(Schema.String, Schema.UndefinedOr(Schema.Json))],
-).annotate({ identifier: "Config.Model.Settings" })
+export const ModelSettings = Schema.StructWithRest(Schema.Struct(Model.Settings.schema.fields), [
+  Schema.Record(Schema.String, Schema.UndefinedOr(Schema.Json)),
+]).annotate({ identifier: "Config.Model.Settings" })
 export type ModelSettings = typeof ModelSettings.Type
 
 const JsonRecord = Schema.Record(Schema.String, Schema.Json)
@@ -84,8 +72,25 @@ export const Reasoning = Schema.Union([
 ]).annotate({ identifier: "Config.Model.Reasoning" })
 export type Reasoning = typeof Reasoning.Type
 
-class Model extends Schema.Class<Model>("Config.Model")({
+export const DiscoveryFormat = Schema.Literals(["openai", "openrouter", "litellm"]).annotate({
+  identifier: "Config.Provider.DiscoveryFormat",
+  description:
+    "How to read the gateway's model list: `openai` reads model IDs, `openrouter` also limits, modalities, tool and reasoning support and prices, `litellm` reads LiteLLM's `/v1/model/info`.",
+})
+
+export class Discovery extends Schema.Class<Discovery>("Config.Provider.Discovery")({
+  format: DiscoveryFormat,
+  path: Schema.String.check(Schema.isPattern(/^\/(?![/\\])[^\\\s]*$/u))
+    .annotate({
+      description:
+        "The model list's URL path on the host of `settings.baseURL`, such as `/v1/models`. It isn't appended to the base URL's path. Defaults to the base URL's path plus `/models`, or for `litellm` that path without a trailing `/v1` plus `/v1/model/info`.",
+    })
+    .pipe(optional),
+}) {}
+
+class ModelConfig extends Schema.Class<ModelConfig>("Config.Model")({
   modelID: ID.pipe(optional),
+  type: Type.pipe(optional),
   family: Family.pipe(optional),
   name: Schema.String.pipe(optional),
   releaseDate: Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}(-\d{2})?$/u))
@@ -93,10 +98,12 @@ class Model extends Schema.Class<Model>("Config.Model")({
     .pipe(optional),
   compatibility: Compatibility.pipe(optional),
   package: Schema.String.pipe(optional),
+  realtime: Realtime.pipe(optional),
   ...ModelOverlays,
   // Partial: unset fields fall back to the base model's capabilities, then the defaults.
   capabilities: Capabilities.mapFields((fields) => ({
     tools: optional(fields.tools),
+    freeform: fields.freeform,
     input: optional(fields.input),
     output: optional(fields.output),
     temperature: fields.temperature,
@@ -107,6 +114,13 @@ class Model extends Schema.Class<Model>("Config.Model")({
   variants: Schema.Struct({
     id: VariantID,
     ...ModelOverlays,
+    // The prompt cache belongs to the model, so a variant can't change it.
+    settings: Schema.StructWithRest(
+      Schema.Struct(Struct.omit(ModelSettings.schema.fields, ["cache"])),
+      ModelSettings.records,
+    )
+      .annotate({ identifier: "Config.Model.VariantSettings" })
+      .pipe(optional),
   }).pipe(Schema.Array, optional),
   cost: Schema.Union([Cost, Cost.pipe(Schema.Array)]).pipe(optional),
   disabled: Schema.Boolean.pipe(optional),
@@ -121,5 +135,11 @@ export class Info extends Schema.Class<Info>("Config.Provider")({
   // Defaults for every model of this provider; model compatibility overrides individual fields.
   compatibility: ProviderCompatibility.pipe(optional),
   ...Overlays,
-  models: Schema.Record(Schema.String, Model).pipe(optional),
+  identity: Schema.String.pipe(optional).annotate({
+    description: "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`.",
+  }),
+  discovery: Discovery.pipe(optional).annotate({
+    description: "Discover the provider's models from its gateway's model list.",
+  }),
+  models: Schema.Record(Schema.String, ModelConfig).pipe(optional),
 }) {}

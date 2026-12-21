@@ -1,6 +1,7 @@
 import { createStore } from "solid-js/store"
 import { createMemo, For, Match, Show, Switch } from "solid-js"
-import { Portal, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
+import { Portal, useRenderer, type JSX } from "@opentui/solid"
+import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import type { TextareaRenderable } from "@opentui/core"
 import { useTheme, useThemes } from "../../context/theme"
 import type { PermissionReply, PermissionRequest } from "@opencode/client"
@@ -9,7 +10,7 @@ import { useData } from "../../context/data"
 import { filetype } from "../../util/filetype"
 import { permissionAlwaysLines, permissionOptionLabel, permissionPresentation } from "../../util/permission"
 import { getScrollAcceleration } from "../../util/scroll"
-import { useConfig } from "../../config"
+import { useConfig, useCursorStyle } from "../../config"
 import { Keymap } from "../../context/keymap"
 import { useInteractivity } from "../../context/interactivity"
 import { usePathFormatter } from "../../context/path-format"
@@ -278,7 +279,7 @@ function RejectPrompt(props: {
   let input: TextareaRenderable
   const enabled = useInteractivity()
   const theme = useTheme()
-  const config = useConfig().data
+  const cursorStyle = useCursorStyle()
   const dimensions = useTerminalDimensions()
   const narrow = createMemo(() => dimensions().width < 80)
   Keymap.createLayer(() => ({
@@ -357,7 +358,7 @@ function RejectPrompt(props: {
           textColor={theme.text.base}
           focusedTextColor={theme.text.base}
           cursorColor={theme.text.base}
-          cursorStyle={config.cursor}
+          cursorStyle={cursorStyle()}
         />
         <box
           id="session.permission.reject.actions"

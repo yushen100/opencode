@@ -1,8 +1,11 @@
 export { Agent } from "./agent.js"
+export { Artifact } from "./artifact.js"
 export { Command } from "./command.js"
 export { Config } from "./config.js"
 export { Connection } from "./connection.js"
 export { Credential } from "./credential.js"
+export { Environment } from "./environment.js"
+export { EnvSecret } from "./env-secret.js"
 export { Event } from "./event.js"
 export { FileSystem } from "./filesystem.js"
 export { Form } from "./form.js"
@@ -25,6 +28,7 @@ export { Vcs } from "./vcs.js"
 export { SessionInbox } from "./session-inbox.js"
 export { SessionError } from "./session-error.js"
 export { SessionMessage } from "./session-message.js"
+export { SessionContextUsage } from "./session-context-usage.js"
 export { SessionStats } from "./session-stats.js"
 export { SessionTransfer } from "./session-transfer.js"
 export { Snapshot } from "./snapshot.js"
@@ -36,6 +40,15 @@ export { PersistentPty } from "./persistent-pty.js"
 export { PtyTicket } from "./pty-ticket.js"
 export { Question } from "./question.js"
 export { Workspace } from "./workspace.js"
-export { Prompt, PromptMention, FileSource, FileAttachment, AgentAttachment } from "./prompt.js"
+export {
+  Prompt,
+  PromptMention,
+  FileSource,
+  FileAttachment,
+  MediaRef,
+  MediaFileAttachment,
+  Attachment,
+  AgentAttachment,
+} from "./prompt.js"
 export { PromptInput } from "./prompt-input.js"
 export * from "./schema.js"

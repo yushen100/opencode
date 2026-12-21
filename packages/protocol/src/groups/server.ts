@@ -1,11 +1,13 @@
 import { Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
-import { UnauthorizedError } from "../errors.js"
+import { ForbiddenError, UnauthorizedError } from "../errors.js"
 
 export const ServerInfo = Schema.Struct({
   version: Schema.String,
   // 0 means the runtime has no OS process identity (e.g. workerd).
   pid: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  // The machine's name, absent where the runtime has none (e.g. workerd).
+  hostname: Schema.optional(Schema.String),
   urls: Schema.Array(Schema.String),
   paths: Schema.Struct({
     tmp: Schema.String,
@@ -53,6 +55,7 @@ export const ServerGroup = HttpApiGroup.make("server.server")
   .add(
     HttpApiEndpoint.post("server.pair", "/api/pair", {
       success: PairingCode,
+      error: ForbiddenError,
     }).annotateMerge(
       OpenApi.annotations({
         identifier: "server.pair",
@@ -65,7 +68,7 @@ export const ServerGroup = HttpApiGroup.make("server.server")
     HttpApiEndpoint.get("server.connect", PAIRING_CONNECT_PATH, {
       params: { code: Schema.String },
       success: PairingSession,
-      error: UnauthorizedError,
+      error: [UnauthorizedError, ForbiddenError],
     }).annotateMerge(
       OpenApi.annotations({
         identifier: "server.connect",

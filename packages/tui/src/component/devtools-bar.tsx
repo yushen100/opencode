@@ -1,5 +1,6 @@
 import { CliRenderEvents, TextAttributes, type Renderable } from "@opentui/core"
-import { TimeToFirstDraw, useRenderer, useTerminalDimensions } from "@opentui/solid"
+import { TimeToFirstDraw, useRenderer } from "@opentui/solid"
+import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { open } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -162,7 +163,7 @@ export function DevToolsBar() {
     const events = await (sessionID
       ? (async () => {
           const events: { readonly created: number }[] = []
-          for await (const event of client.api.session.log({ sessionID, follow: false })) {
+          for await (const event of client.api.experimental.session.log({ sessionID, follow: false })) {
             if (event.type !== "log.synced") events.push(event)
           }
           // Durable events stay in aggregate order even when their wall-clock timestamps differ.

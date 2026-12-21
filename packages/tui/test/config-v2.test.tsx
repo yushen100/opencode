@@ -73,11 +73,22 @@ test("resolves nested config and keybind defaults", () => {
   })
   expect(config.session.new_location).toBe("launch")
   expect(config.session.tps).toBe(true)
+  expect(config.cursor).toEqual({ style: "block", blinking: true })
+  expect(resolve({ cursor: { style: "line" } }, { terminalSuspend: true }).cursor).toEqual({
+    style: "line",
+    blinking: true,
+  })
+  expect(resolve({ cursor: { blinking: false } }, { terminalSuspend: true }).cursor).toEqual({
+    style: "block",
+    blinking: false,
+  })
 })
 
 test("resolves automatic tabs from the terminal environment", () => {
   expect(resolve({}, { terminalSuspend: true, environment: {} }).tabs.enabled).toBe(true)
   expect(resolve({}, { terminalSuspend: true, environment: { HERDR_ENV: "1" } }).tabs.enabled).toBe(false)
+  expect(resolve({}, { terminalSuspend: true, environment: { HC_TERMINAL_ID: "term-1" } }).tabs.enabled).toBe(false)
+  expect(resolve({}, { terminalSuspend: true, environment: { HC_TERMINAL_ID: "" } }).tabs.enabled).toBe(true)
   expect(
     resolve({ tabs: { mode: "on" } }, { terminalSuspend: true, environment: { HERDR_ENV: "1" } }).tabs.enabled,
   ).toBe(true)
@@ -117,7 +128,7 @@ test("shows the TPS default in session settings", () => {
 test("shows transcript verbosity in session settings", () => {
   expect(settings.find((setting) => setting.path.join(".") === "session.verbosity")).toMatchObject({
     category: "Session",
-    default: "medium",
+    default: "low",
     values: ["low", "medium", "high"],
   })
 })
@@ -165,8 +176,8 @@ test("preserves current navigation defaults", () => {
   expect(config.keybinds.get("session.tab.select.10")).toMatchObject([{ key: "<leader>0,ctrl+0" }])
   expect(config.keybinds.get("session.message.next")).toEqual([])
   expect(config.keybinds.get("session.message.previous")).toEqual([])
-  expect(config.keybinds.get("session.message.user.next")).toEqual([])
-  expect(config.keybinds.get("session.message.user.previous")).toEqual([])
+  expect(config.keybinds.get("session.message.user.next")).toMatchObject([{ key: "super+alt+]" }])
+  expect(config.keybinds.get("session.message.user.previous")).toMatchObject([{ key: "super+alt+[" }])
   expect(config.keybinds.get("input.buffer.home")).toEqual([])
   expect(config.keybinds.get("input.buffer.end")).toEqual([])
   expect(config.keybinds.get("prompt.images.view")).toMatchObject([{ key: "<leader>i" }])

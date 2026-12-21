@@ -9,6 +9,7 @@ import { Effect, Schedule, Schema } from "effect"
 import { Session } from "@opencode/schema/session"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
+import { CallbackBindRetryDelay } from "@opencode/core/plugin/provider/openai"
 import { ServerFetch } from "../src/fetch"
 
 const options = {
@@ -35,17 +36,7 @@ it.live("returns LocationNotFoundError for a missing folder and recovers once it
       ),
     )
     expect(created.status).toBe(200)
-    const session = Schema.decodeUnknownSync(Schema.Struct({ data: Session.Info }))(
-      yield* Effect.promise(() => created.json()),
-    ).data
-    const endpoints = [
-      "/api/model",
-      "/api/integration",
-      `/api/session/${session.id}/permission`,
-      `/api/experimental/session/${session.id}/instructions/entries`,
-      `/api/session/${session.id}/form`,
-      "/api/session/global/form",
-    ]
+    const endpoints = ["/api/model", "/api/integration", "/api/session/global/form"]
     for (const endpoint of endpoints) {
       const response = yield* Effect.promise(() =>
         handler(
@@ -70,6 +61,59 @@ it.live("returns LocationNotFoundError for a missing folder and recovers once it
       ),
     )
     expect(recovered.status).toBe(200)
+  }),
+)
+
+it.live("manages a session whose directory was deleted", () =>
+  Effect.gen(function* () {
+    const config = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-deleted-directory-")))
+    const directory = path.join(config.path, "project")
+    yield* Effect.promise(() => fs.mkdir(directory))
+    const handler = yield* ServerFetch.make({ ...options, config: { directory: config.path } })
+    const request = (endpoint: string, method: string, body?: unknown) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://opencode.local${endpoint}`, {
+            method,
+            headers: { "content-type": "application/json" },
+            body: body === undefined ? undefined : JSON.stringify(body),
+          }),
+        ),
+      )
+    const created = yield* request("/api/session", "POST", { location: { directory } })
+    expect(created.status).toBe(200)
+    const session = Schema.decodeUnknownSync(Schema.Struct({ data: Session.Info }))(
+      yield* Effect.promise(() => created.json()),
+    ).data
+    yield* Effect.promise(() => fs.rm(directory, { recursive: true }))
+
+    const statuses = [
+      yield* request(`/api/session/${session.id}`, "PATCH", { title: "Renamed" }),
+      yield* request(`/api/session/${session.id}`, "PATCH", { archived: true }),
+      yield* request(`/api/session/${session.id}/interrupt`, "POST"),
+      yield* request(`/api/experimental/session/${session.id}/instructions/entries`, "GET"),
+    ].map((response) => response.status)
+    expect(statuses).toEqual([204, 204, 200, 200])
+
+    const fetched = yield* request(`/api/session/${session.id}`, "GET")
+    const updated = Schema.decodeUnknownSync(Schema.Struct({ data: Session.Info }))(
+      yield* Effect.promise(() => fetched.json()),
+    ).data
+    expect(updated.title).toBe("Renamed")
+    expect(updated.time.archived).toBeDefined()
+
+    // Title generation still runs in the session's folder.
+    const generated = yield* request(`/api/session/${session.id}`, "PATCH", { title: "" })
+    expect(generated.status).toBe(404)
+    expect(yield* Effect.promise(() => generated.json())).toEqual({
+      _tag: "LocationNotFoundError",
+      location: { directory },
+      message: `Location not found: ${directory}`,
+    })
+
+    const missing = yield* request("/api/session/ses_missing/interrupt", "POST")
+    expect(missing.status).toBe(404)
+    expect(((yield* Effect.promise(() => missing.json())) as { _tag: string })._tag).toBe("SessionNotFoundError")
   }),
 )
 
@@ -114,6 +158,15 @@ function occupy(port: number, cancel = false) {
     return requests
   })
 }
+
+// A server without its own config directory reads the developer's global config, whose remote MCP servers would
+// reach the network.
+const isolated = Effect.gen(function* () {
+  const config = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-openai-oauth-")))
+  return yield* ServerFetch.make({ ...options, config: { ...options.config, directory: config.path } }).pipe(
+    Effect.provideService(CallbackBindRetryDelay, 0),
+  )
+})
 
 const connectOpenAI = (handler: Handler) =>
   Effect.gen(function* () {
@@ -174,6 +227,16 @@ it.live("activates credentials through the HttpApi", () =>
     const handler = yield* ServerFetch.make(options)
     const response = yield* Effect.promise(() =>
       handler(new Request("http://opencode.local/api/credential/cred_missing/activate", { method: "POST" })),
+    )
+    expect(response.status).toBe(204)
+  }),
+)
+
+it.live("removes credentials through the HttpApi", () =>
+  Effect.gen(function* () {
+    const handler = yield* ServerFetch.make(options)
+    const response = yield* Effect.promise(() =>
+      handler(new Request("http://opencode.local/api/credential/cred_missing", { method: "DELETE" })),
     )
     expect(response.status).toBe(204)
   }),
@@ -375,7 +438,7 @@ it.live("returns 404 when a previously readable file is deleted", () =>
 it.live("cancels a stale OpenAI OAuth callback server before falling back", () =>
   Effect.gen(function* () {
     const requests = yield* occupy(1455, true)
-    const handler = yield* ServerFetch.make(options)
+    const handler = yield* isolated
     const response = yield* connectOpenAI(handler)
 
     expect(response.status).toBe(200)
@@ -388,7 +451,7 @@ it.live("cancels a stale OpenAI OAuth callback server before falling back", () =
 it.live("falls back to port 1457 when OpenAI OAuth port 1455 remains busy", () =>
   Effect.gen(function* () {
     const requests = yield* occupy(1455)
-    const handler = yield* ServerFetch.make(options)
+    const handler = yield* isolated
     const response = yield* connectOpenAI(handler)
 
     expect(response.status).toBe(200)
@@ -398,25 +461,21 @@ it.live("falls back to port 1457 when OpenAI OAuth port 1455 remains busy", () =
   }),
 )
 
-it.live(
-  "explains how to recover when both OpenAI OAuth callback ports are busy",
-  () =>
-    Effect.gen(function* () {
-      yield* occupy(1455)
-      yield* occupy(1457)
-      const handler = yield* ServerFetch.make(options)
-      const response = yield* connectOpenAI(handler)
+it.live("explains how to recover when both OpenAI OAuth callback ports are busy", () =>
+  Effect.gen(function* () {
+    yield* occupy(1455)
+    yield* occupy(1457)
+    const handler = yield* isolated
+    const response = yield* connectOpenAI(handler)
 
-      expect(response.status).toBe(400)
-      expect(yield* Effect.promise(() => response.json())).toEqual({
-        _tag: "InvalidRequestError",
-        message:
-          "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.",
-        kind: "integration_authorization",
-      })
-    }),
-  // Real retries wait 18 * 200 ms; startup and scoped cleanup also count toward the deadline.
-  { timeout: 10_000 },
+    expect(response.status).toBe(400)
+    expect(yield* Effect.promise(() => response.json())).toEqual({
+      _tag: "InvalidRequestError",
+      message:
+        "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.",
+      kind: "integration_authorization",
+    })
+  }),
 )
 
 it.live("serves the session view operation and missing-session error", () =>

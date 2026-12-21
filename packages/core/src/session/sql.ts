@@ -1,7 +1,9 @@
-import { sqliteTable, text, integer, index, primaryKey, real, uniqueIndex } from "drizzle-orm/sqlite-core"
+import { blob, sqliteTable, text, integer, index, primaryKey, real, uniqueIndex } from "drizzle-orm/sqlite-core"
 import { sql } from "drizzle-orm"
 import { directoryColumn, pathColumn } from "../database/path.js"
 import { ProjectTable } from "../project/sql.js"
+import { BlobV2Table } from "../blob-store/sql.js"
+import type { BlobStore } from "@opencode/schema/blob-store"
 import type { SessionMessage } from "./message.js"
 import type { SessionInbox } from "./inbox.js"
 import type { Agent } from "@opencode/schema/agent"
@@ -9,16 +11,22 @@ import type { FileDiff } from "@opencode/schema/file-diff"
 import type { Permission } from "@opencode/schema/permission"
 import type { Project } from "@opencode/schema/project"
 import type { SessionSchema } from "./schema.js"
+import type { SessionStored } from "./stored.js"
 import type { Workspace } from "@opencode/schema/workspace"
 import { Timestamps } from "../database/schema.sql.js"
 import type { Instruction } from "@opencode/schema/instruction"
 import type { Session } from "@opencode/schema/session"
-import type { CompactionPayload, MovePayload, SyntheticPayload, UserPayload } from "@opencode/schema/session-inbox"
+import type { CompactionPayload, MovePayload, SyntheticPayload } from "@opencode/schema/session-inbox"
 import type { RevertV1 } from "@opencode/schema/session-revert"
+import type { SessionAsset } from "@opencode/schema/session-asset"
 import type { Schema } from "effect"
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
-type SessionMessageData = DistributiveOmit<(typeof SessionMessage.Info)["Encoded"], "type" | "id">
+type SessionMessageData = DistributiveOmit<
+  Exclude<(typeof SessionMessage.Info)["Encoded"], { readonly type: "user" }> | (typeof SessionStored.User)["Encoded"],
+  "type" | "id"
+>
+export type SessionPartData = SessionMessage.AssistantContentEncoded
 
 export const SessionTable = sqliteTable(
   "session_v2",
@@ -58,6 +66,7 @@ export const SessionTable = sqliteTable(
       variant?: string
     }>(),
     ...Timestamps,
+    time_busy: integer(),
     time_idle: integer(),
     time_viewed: integer(),
     idle_outcome: text().$type<NonNullable<Session.Info["outcome"]>>(),
@@ -66,14 +75,19 @@ export const SessionTable = sqliteTable(
     /** The execution claim timestamp (historical column name; see SessionStore.claim). */
     time_suspended: integer(),
     resume_attempts: integer().notNull().default(0),
+    /** Work recorded for the Session that no drain has taken yet (see SessionDoorbell). */
+    doorbell: integer({ mode: "boolean" }).notNull().default(false),
   },
   (table) => [
     index("session_v2_project_idx").on(table.project_id),
     index("session_v2_workspace_idx").on(table.workspace_id),
-    index("session_v2_parent_idx").on(table.parent_id),
+    index("session_v2_parent_time_updated_idx").on(table.parent_id, table.time_updated),
     index("session_v2_time_suspended_idx")
       .on(table.time_suspended)
       .where(sql`${table.time_suspended} is not null`),
+    index("session_v2_doorbell_idx")
+      .on(table.id)
+      .where(sql`${table.doorbell} = 1`),
   ],
 )
 
@@ -98,28 +112,26 @@ export const SessionMessageTable = sqliteTable(
   ],
 )
 
-export const SessionPendingTable = sqliteTable(
-  "session_pending",
+export const SessionPartTable = sqliteTable(
+  "session_part",
   {
-    id: text().$type<SessionMessage.ID>().primaryKey(),
+    message_id: text()
+      .$type<SessionMessage.ID>()
+      .notNull()
+      .references(() => SessionMessageTable.id, { onDelete: "cascade" }),
     session_id: text()
       .$type<SessionSchema.ID>()
       .notNull()
       .references(() => SessionTable.id, { onDelete: "cascade" }),
-    type: text().$type<SessionInbox.Info["type"]>().notNull(),
-    data: text({ mode: "json" }).$type<UserPayload | SyntheticPayload | Record<string, never>>().notNull(),
-    delivery: text().$type<SessionInbox.Delivery>(),
-    admitted_seq: integer().notNull(),
-    time_created: integer()
-      .notNull()
-      .$default(() => Date.now()),
+    ordinal: integer().notNull(),
+    type: text().$type<SessionMessage.AssistantContent["type"]>().notNull(),
+    call_id: text(),
+    ...Timestamps,
+    data: text({ mode: "json" }).notNull().$type<SessionPartData>(),
   },
   (table) => [
-    index("session_pending_session_delivery_seq_idx").on(table.session_id, table.delivery, table.admitted_seq),
-    uniqueIndex("session_pending_session_compaction_idx")
-      .on(table.session_id)
-      .where(sql`${table.type} = 'compaction'`),
-    uniqueIndex("session_pending_session_admitted_seq_idx").on(table.session_id, table.admitted_seq),
+    primaryKey({ columns: [table.message_id, table.ordinal] }),
+    index("session_part_session_message_idx").on(table.session_id, table.message_id, table.ordinal),
   ],
 )
 
@@ -132,8 +144,12 @@ export const SessionInboxTable = sqliteTable(
       .notNull()
       .references(() => SessionTable.id, { onDelete: "cascade" }),
     type: text().$type<SessionInbox.Info["type"]>().notNull(),
-    payload: text({ mode: "json" }).$type<UserPayload | SyntheticPayload | CompactionPayload | MovePayload>().notNull(),
+    payload: text({ mode: "json" })
+      .$type<SessionStored.UserPayload | SyntheticPayload | CompactionPayload | MovePayload>()
+      .notNull(),
     delivery: text().$type<SessionInbox.Delivery>().notNull(),
+    // Deprecated: unused, retained for downgrade compatibility.
+    wake_on_restart: integer({ mode: "boolean" }).notNull().default(false),
     enqueued_seq: integer().notNull(),
     time_created: integer()
       .notNull()
@@ -175,3 +191,107 @@ export const InstructionStateTable = sqliteTable("instruction_state", {
   initial_values: text({ mode: "json" }).notNull().$type<Instruction.Values>(),
   current_values: text({ mode: "json" }).notNull().$type<Instruction.Values>(),
 })
+
+/**
+ * The session media store before `blob_v2`. Kept so older builds still run cleanly and pre-blob-store dev rows stay
+ * readable and releasable through `SessionBlob`'s fallback without migrating them at startup.
+ */
+export const LegacyBlobTable = sqliteTable("blob", {
+  hash: text().primaryKey(),
+  mime: text().notNull(),
+  bytes: integer().notNull(),
+  width: integer(),
+  height: integer(),
+  data: blob({ mode: "buffer" }).notNull(),
+  time_created: integer()
+    .notNull()
+    .$default(() => Date.now()),
+})
+
+/** See {@link LegacyBlobTable}. */
+export const LegacyBlobRefTable = sqliteTable(
+  "blob_ref",
+  {
+    session_id: text()
+      .$type<SessionSchema.ID>()
+      .notNull()
+      .references(() => SessionTable.id, { onDelete: "cascade" }),
+    message_id: text().$type<SessionMessage.ID>().notNull(),
+    hash: text()
+      .notNull()
+      .references(() => LegacyBlobTable.hash, { onDelete: "cascade" }),
+    seq: integer().notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.session_id, table.message_id, table.hash] }),
+    index("blob_ref_hash_idx").on(table.hash),
+    index("blob_ref_session_seq_idx").on(table.session_id, table.seq),
+  ],
+)
+
+/**
+ * Which message or pending inbox row uses which blob, so a blob a session's media no longer needs can go. A paste's
+ * message keeps a `media:<hash>` ref; this links it to the session's `blob_v2` row with those bytes.
+ */
+export const BlobRefTable = sqliteTable(
+  "blob_ref_v2",
+  {
+    session_id: text()
+      .$type<SessionSchema.ID>()
+      .notNull()
+      .references(() => SessionTable.id, { onDelete: "cascade" }),
+    message_id: text().$type<SessionMessage.ID>().notNull(),
+    blob_id: text()
+      .$type<BlobStore.ID>()
+      .notNull()
+      .references(() => BlobV2Table.id, { onDelete: "cascade" }),
+    seq: integer().notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.session_id, table.message_id, table.blob_id] }),
+    index("blob_ref_v2_blob_idx").on(table.blob_id),
+    index("blob_ref_v2_session_seq_idx").on(table.session_id, table.seq),
+  ],
+)
+
+/**
+ * The session asset index: one row per appearance of an image, video, audio file or document in a session's transcript, written
+ * by `SessionAsset` after the messages are projected. `key` is shared by every appearance of one file, and `time_created`
+ * is its message's. `message_id`
+ * has no foreign key: a committed revert removes the rows of the messages it deleted itself, so it can report them.
+ */
+export const SessionAssetTable = sqliteTable(
+  "session_asset",
+  {
+    id: text().primaryKey(),
+    session_id: text()
+      .$type<SessionSchema.ID>()
+      .notNull()
+      .references(() => SessionTable.id, { onDelete: "cascade" }),
+    message_id: text().$type<SessionMessage.ID>().notNull(),
+    seq: integer().notNull(),
+    position: integer().notNull(),
+    call_id: text(),
+    source: text().$type<SessionAsset.Source>().notNull(),
+    type: text().$type<SessionAsset.Type>().notNull(),
+    mime: text().notNull(),
+    name: text(),
+    key: text().notNull(),
+    blob_id: text()
+      .$type<BlobStore.ID>()
+      .references(() => BlobV2Table.id, { onDelete: "set null" }),
+    path: text(),
+    environment_id: text(),
+    bytes: integer(),
+    width: integer(),
+    height: integer(),
+    duration_ms: integer(),
+    text: text(),
+    ...Timestamps,
+  },
+  (table) => [
+    index("session_asset_session_seq_idx").on(table.session_id, table.seq, table.position),
+    index("session_asset_session_key_idx").on(table.session_id, table.key),
+    index("session_asset_blob_idx").on(table.blob_id),
+  ],
+)

@@ -1,12 +1,17 @@
 import { expect } from "bun:test"
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import path from "path"
-import { Clock, Deferred, Effect } from "effect"
+import { Clock, Deferred, Effect, Fiber, Logger, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { Command } from "@opencode/core/command"
 import { Bus } from "@opencode/core/bus"
 import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
 import { Plugin } from "@opencode/core/plugin"
+import { PluginHost } from "@opencode/core/plugin/host"
+import { Rpc } from "@opencode/core/rpc"
+import { Event } from "@opencode/schema/config"
 import { PluginModule } from "@opencode/core/plugin/module"
 import { Session } from "@opencode/core/session"
 import { SessionSchema } from "@opencode/core/session/schema"
@@ -105,6 +110,125 @@ it.live("loads a local plugin with its configured options", () =>
   }),
 )
 
+it.live("serves a local plugin's Psychoscript GUI manifest, and reloads it alone when only plugin.toml changes", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const bus = yield* Bus.Service
+    yield* plugins.awaitActivation
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => mkdtemp(path.join(tmpdir(), "opencode-plugin-gui-"))),
+      (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    )
+    const starts = path.join(directory, "starts")
+    const manifest = 'id = "fixture-gui"\nname = "Fixture GUI"\nversion = "0.1.0"\ncontract = "1.19"\n'
+    yield* Effect.promise(async () => {
+      await writeFile(
+        path.join(directory, "index.ts"),
+        `import { appendFileSync } from "node:fs"\nexport default { id: "fixture.gui", setup() { appendFileSync(${JSON.stringify(starts)}, "x") } }`,
+      )
+      await writeFile(path.join(directory, "plugin.toml"), manifest)
+    })
+    const realDir = yield* Effect.promise(() => realpath(directory))
+    const updates: string[] = []
+    yield* Effect.acquireRelease(
+      bus.listen((event) =>
+        Effect.sync(() => void (event.type === Plugin.Event.Updated.type && updates.push(event.type))),
+      ),
+      (unsubscribe) => unsubscribe,
+    )
+    const modules = yield* PluginModule.make().pipe(Effect.provide(Watcher.testLayer))
+    const load = Effect.gen(function* () {
+      const definition = yield* modules.load({ type: "add", target: directory, options: { token: "secret" } })
+      if ("pending" in definition || "blocked" in definition) return yield* Effect.die("Local plugin was not loaded")
+      return definition
+    })
+    const first = yield* load
+    yield* plugins.activate([first])
+    const id = Plugin.ID.make("fixture.gui")
+
+    expect((yield* plugins.list()).find((plugin) => plugin.id === id)?.features).toEqual({ server: true, gui: true })
+    const served = yield* plugins.gui(id)
+    expect(served).toMatchObject({
+      directory: realDir,
+      manifest: path.join(realDir, "plugin.toml"),
+      // The GUI gets the options its server entry gets.
+      options: { token: "secret" },
+    })
+    // Windows receive the revision, so it is opaque: the plugin's options never reach them.
+    expect(served?.revision).toMatch(/^[0-9a-f]{64}$/)
+    expect(served?.files).toBeUndefined()
+    const withFiles = yield* plugins.gui(id, { includeFiles: true })
+    expect(withFiles?.files?.map((f) => f.path)).toContain("plugin.toml")
+    expect(withFiles?.revision).not.toBe(served?.revision)
+    const unchanged = yield* plugins.gui(id, { includeFiles: true, revision: withFiles?.revision })
+    expect(unchanged?.files).toBeUndefined()
+    expect(unchanged?.revision).toBe(withFiles?.revision)
+    const oversized = path.join(directory, "huge.js")
+    yield* Effect.promise(() => writeFile(oversized, "x".repeat(2 * 1024 * 1024 + 1)))
+    const overflow = yield* plugins.gui(id, { includeFiles: true }).pipe(
+      Effect.ensuring(Effect.promise(() => rm(oversized, { force: true }))),
+    )
+    expect(overflow?.files).toBeUndefined()
+    expect(overflow?.filesError).toBe("plugin file exceeds 2 MiB limit")
+    expect(yield* plugins.gui(Plugin.ID.make("missing"))).toBeUndefined()
+
+    // Editing only plugin.toml reloads the GUI without restarting the server entry.
+    yield* Effect.promise(() => writeFile(path.join(directory, "plugin.toml"), `${manifest}# edited\n`))
+    const edited = yield* load
+    const published = updates.length
+    yield* plugins.activate([edited])
+
+    expect(edited.revision).toBe(first.revision)
+    const afterManifest = (yield* plugins.gui(id))?.revision
+    expect(afterManifest).not.toBe(served?.revision)
+    expect(updates.length).toBe(published + 1)
+
+    // Editing a GUI script inside the folder also bumps revision and publishes plugin.updated without restarting server.
+    yield* Effect.promise(() => writeFile(path.join(directory, "init.js"), "// edited\n"))
+    const scriptEdited = yield* load
+    yield* plugins.activate([scriptEdited])
+    expect(scriptEdited.revision).toBe(first.revision)
+    expect((yield* plugins.gui(id))?.revision).not.toBe(afterManifest)
+    expect(updates.length).toBe(published + 2)
+    expect(yield* Effect.promise(() => Bun.file(starts).text())).toBe("x")
+  }).pipe(Effect.scoped),
+)
+
+it.live("warns and drops GUI on a legacy .cjs bundle without failing server plugin load", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    yield* plugins.awaitActivation
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => mkdtemp(path.join(tmpdir(), "opencode-plugin-legacy-gui-"))),
+      (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    )
+    yield* Effect.promise(async () => {
+      await writeFile(path.join(directory, "index.ts"), 'export default { id: "fixture.legacy", setup() {} }')
+      await writeFile(path.join(directory, "gui-experimental.cjs"), "module.exports = {}")
+    })
+    const warnings: unknown[] = []
+    const modules = yield* PluginModule.make().pipe(Effect.provide(Watcher.testLayer))
+    const loaded = yield* modules.load({ type: "add", target: directory, options: { token: "secret" } }).pipe(
+      Effect.provide(
+        Logger.layer([
+          Logger.make((entry) => {
+            if (entry.logLevel === "Warn") warnings.push(entry.message)
+          }),
+        ]),
+      ),
+    )
+    if ("pending" in loaded || "blocked" in loaded) return yield* Effect.die("Local plugin was not loaded")
+    yield* plugins.activate([loaded])
+    const id = Plugin.ID.make("fixture.legacy")
+
+    expect((yield* plugins.list()).find((plugin) => plugin.id === id)).toMatchObject({
+      state: { status: "active" },
+      features: { server: true },
+    })
+    expect(yield* plugins.gui(id)).toBeUndefined()
+    expect(warnings.some((msg) => JSON.stringify(msg).includes("legacy Electron .cjs GUI bundle"))).toBe(true)
+  }).pipe(Effect.scoped),
+)
 it.effect("unloading a plugin removes its commands and runs cleanup", () =>
   Effect.gen(function* () {
     const plugins = yield* Plugin.Service
@@ -642,5 +766,102 @@ it.effect("activates a saved credential through the context", () =>
 
     expect(yield* plugins.list()).toMatchObject([{ id: "activate-credential", state: { status: "active" } }])
     expect(yield* integrations.connection.active(integrationID)).toMatchObject({ id: first.id, label: "First" })
+  }),
+)
+
+it.effect("a rejected Promise plugin OAuth authorize or refresh fails with its authorization error", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const credentials = yield* Credential.Service
+    const integrations = yield* Integration.Service
+    const integrationID = Integration.ID.make("promise-oauth-reject")
+    const methodID = Integration.MethodID.make("oauth")
+    const expired = Credential.OAuth.make({
+      type: "oauth",
+      methodID,
+      access: "expired-access",
+      refresh: "fixture-refresh",
+      expires: (yield* Clock.currentTimeMillis) + 60_000,
+    })
+    const stored = yield* credentials.create({ integrationID, label: "Fixture", value: expired })
+    yield* TestClock.adjust("2 minutes")
+
+    yield* plugins.activate([
+      {
+        ...fromPromise({
+          id: "promise-oauth-reject",
+          async setup(ctx) {
+            await ctx.integration.transform((editor) => {
+              editor.method.update({
+                integrationID,
+                method: { id: methodID, type: "oauth", label: "Fixture" },
+                authorize: () => Promise.reject(new Error("Invalid login")),
+                refresh: () => Promise.reject(new Error("Refresh rejected")),
+              })
+            })
+          },
+        }),
+        revision: "1",
+      },
+    ])
+    yield* plugins.awaitActivation
+
+    const connect = yield* integrations.oauth.connect({ integrationID, methodID }).pipe(Effect.flip)
+    expect(connect).toBeInstanceOf(Integration.AuthorizationError)
+    expect(connect.cause).toMatchObject({ message: "Invalid login" })
+
+    const resolve = yield* integrations.connection
+      .resolve({ type: "credential", method: "oauth", id: stored.id, label: stored.label })
+      .pipe(Effect.flip)
+    expect(resolve).toBeInstanceOf(Integration.AuthorizationError)
+    expect(resolve.cause).toMatchObject({ message: "Refresh rejected" })
+  }),
+)
+
+it.effect("host event subscriptions deliver requested rpc types and ignore unknown types", () =>
+  Effect.gen(function* () {
+    const bus = yield* Bus.Service
+    const host = yield* PluginHost.make(yield* Plugin.Service, "test")
+    const fiber = yield* host.event
+      // @ts-expect-error untyped JavaScript plugins can still pass unknown type names
+      .subscribe({ types: ["rpc.test.ping", "test.unknown"] })
+      .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
+
+    yield* bus.publish(Event.Updated, {})
+    yield* bus.publish(Rpc.eventDefinition("rpc.test.ping"), { value: 1 })
+
+    expect(Array.from(yield* Fiber.join(fiber)).map((event) => [event.type, event.data])).toEqual([
+      ["rpc.test.ping", { value: 1 }],
+    ])
+  }),
+)
+
+it.effect("unknown event type warnings name the subscribing plugin", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const warnings: unknown[] = []
+    yield* plugins.activate([
+      {
+        id: "probe",
+        revision: "1",
+        effect: (ctx) =>
+          ctx.event
+            // @ts-expect-error untyped JavaScript plugins can still pass unknown type names
+            .subscribe({ types: ["test.unknown"] })
+            .pipe(
+              Stream.runDrain,
+              Effect.forkScoped({ startImmediately: true }),
+              Effect.provide(
+                Logger.layer([
+                  Logger.make((entry) => {
+                    if (entry.logLevel === "Warn") warnings.push(entry.message)
+                  }),
+                ]),
+              ),
+            ),
+      },
+    ])
+
+    expect(warnings).toEqual([["ignoring unknown event types", { pluginID: "probe", types: ["test.unknown"] }]])
   }),
 )

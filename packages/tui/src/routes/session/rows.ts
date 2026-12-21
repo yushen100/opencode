@@ -1,5 +1,5 @@
 import type { SessionInboxEnqueued, SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
-import { createEffect, on, onCleanup, type Accessor } from "solid-js"
+import { batch, createEffect, on, onCleanup, type Accessor } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { useConfig } from "../../config"
 import { useData } from "../../context/data"
@@ -44,7 +44,12 @@ export async function completeGroupBoundary(input: {
   }
 }
 
-export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessionID: string) => void) {
+export function createSessionRows(
+  sessionID: Accessor<string>,
+  onSynced?: (sessionID: string) => void,
+  beforePublish?: () => void,
+  onRebuilt?: (delta: number) => void,
+) {
   const data = useData()
   const client = useClient()
   const config = useConfig()
@@ -62,8 +67,11 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
     )
     const visible = queued.size === 0 ? messages : messages.filter((message) => !queued.has(message.id))
     const boundary = revertBoundary()
+    // IDs don't follow the transcript: a queued or steered prompt keeps the ID it was admitted with and moves to the end
+    // on delivery, so hide from the boundary's place. Only a boundary that isn't loaded falls back to IDs.
+    const cut = boundary ? visible.findIndex((message) => message.id === boundary) : -1
     const rows = reduceSessionRows(
-      boundary ? visible.filter((message) => message.id < boundary) : visible,
+      !boundary ? visible : cut === -1 ? visible.filter((message) => message.id < boundary) : visible.slice(0, cut),
       inputs,
       turnTokens(),
       verbosity(),
@@ -84,19 +92,23 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
   // row into another store object whenever older history is prepended, remounting the whole transcript.
   // Rows inserted live carry no key, so key the current rows too before matching.
   function rebuild() {
-    setRows(
-      produce((draft) => {
-        draft.forEach((row) => {
-          row.key = rowKey(row)
-        })
-      }),
-    )
-    setRows(
-      reconcile(
-        reduce().map((row) => ({ ...row, key: rowKey(row) })),
-        { key: "key" },
-      ),
-    )
+    const before = rows.length
+    batch(() => {
+      setRows(
+        produce((draft) => {
+          draft.forEach((row) => {
+            row.key = rowKey(row)
+          })
+        }),
+      )
+      setRows(
+        reconcile(
+          reduce().map((row) => ({ ...row, key: rowKey(row) })),
+          { key: "key" },
+        ),
+      )
+      onRebuilt?.(rows.length - before)
+    })
   }
 
   function pendingPermissions() {
@@ -131,7 +143,7 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
             rows,
             messages: () => data.session.message.list(id).length,
             more: () => data.session.message.more(id),
-            loadMore: () => data.session.message.loadMore(id),
+            loadMore: () => data.session.message.loadMore(id, { beforePublish }),
             active: () => sessionID() === id,
           }).catch(() => undefined)
           if (sessionID() === id) onSynced?.(id)
@@ -370,6 +382,8 @@ export function reduceSessionRows(
     })
     usage.previousTurnCache = { read: last.tokens.cache.read, model: last.model }
   }
+  // An execution failure that repeats the error of the turn's last step or compaction is already on screen.
+  let shownError: SessionMessageAssistant["error"]
   const entries = [
     ...messages.filter((message) => !pending.has(message.id)),
     ...pendingCompactions,
@@ -377,10 +391,15 @@ export function reduceSessionRows(
   ].reduce<ProjectionEntry[]>((rows, message) => {
     if (message.type !== "assistant") {
       if (message.type === "idle") {
+        if (message.error && (message.error.type !== shownError?.type || message.error.message !== shownError.message))
+          rows.push({ entry: { type: "message", messageID: message.id }, path: [], closesPrevious: true })
+        shownError = undefined
         flushTurn(rows)
         return rows
       }
       if (message.type === "synthetic" && !message.description?.trim()) return rows
+      if (message.type === "compaction" && message.status !== "running")
+        shownError = message.status === "failed" ? message.error : undefined
       if (message.type === "compaction" && message.status === "completed" && usage) usage.previousTurnCache = undefined
       rows.push({
         entry: { type: "message", messageID: message.id },
@@ -390,6 +409,7 @@ export function reduceSessionRows(
       return rows
     }
     usage?.steps.push(message)
+    shownError = message.error
     const ordinals = { text: 0, reasoning: 0 }
     message.content.forEach((part) => {
       const partID = part.type === "tool" ? part.id : `${part.type}:${ordinals[part.type]++}`
@@ -422,63 +442,6 @@ export function cacheReuseDrop(previous: CacheUsage | undefined, current: CacheU
   // OpenAI cache reads can move between one and two 1,024-token buckets without a material loss of reuse.
   if (current.model.providerID === "openai" && drop >= 1_024 && drop <= 2_048) return
   return drop > 0 ? drop : undefined
-}
-
-// `legacy` marks a session without idle markers, where a turn ends at the next prompt. Reactive
-// callers should pass it from a shared memo: the default scans every message, which subscribes
-// the footer to the whole history.
-export function turnDuration(
-  message: SessionMessageAssistant,
-  messages: SessionMessageInfo[],
-  position?: number,
-  legacy = legacyTurns(messages),
-) {
-  if (message.time.completed === undefined) return 0
-  const index = position ?? messages.findIndex((item) => item.id === message.id)
-  const input = messages[inputIndex(messages, index === -1 ? messages.length : index, legacy)]
-  return Math.max(0, message.time.completed - (input?.time.created ?? message.time.created))
-}
-
-export function turnTokensPerSecond(
-  message: SessionMessageAssistant,
-  messages: SessionMessageInfo[],
-  position?: number,
-  legacy = legacyTurns(messages),
-) {
-  const index = position ?? messages.findIndex((item) => item.id === message.id)
-  const end = index === -1 ? messages.length : index + 1
-  const start = inputIndex(messages, end, legacy)
-  const steps = messages
-    .slice(start + 1, end)
-    .filter((item): item is SessionMessageAssistant => item.type === "assistant")
-  const durations = steps.flatMap((step) =>
-    step.time.streamed === undefined ? [] : [Math.max(0, step.time.streamed - step.time.created)],
-  )
-  if (steps.length === 0 || durations.length !== steps.length) return
-  const output = steps.reduce((total, step) => total + (step.tokens?.output ?? 0) + (step.tokens?.reasoning ?? 0), 0)
-  const duration = durations.reduce((total, value) => total + value, 0)
-  if (output <= 0 || duration <= 0) return
-  // Aggregate before dividing so each step is weighted by its provider-active duration.
-  return output / (duration / 1_000)
-}
-
-export function legacyTurns(messages: SessionMessageInfo[]) {
-  return !messages.some((message) => message.type === "idle")
-}
-
-function inputIndex(messages: SessionMessageInfo[], end: number, legacy: boolean) {
-  // Reading a sliced prefix subscribes every footer to unrelated historical messages, so walk
-  // back only as far as the turn boundary: the nearest input in legacy sessions, otherwise the
-  // first input after the previous idle marker.
-  let input = -1
-  for (let index = end - 1; index >= 0; index--) {
-    const message = messages[index]
-    if (message.type === "idle") return input
-    if (message.type !== "user" && message.type !== "synthetic") continue
-    if (legacy) return index
-    input = index
-  }
-  return input
 }
 
 function hasTokenUsage(

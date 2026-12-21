@@ -4,5 +4,7 @@
   "compilerOptions": {
     "allowImportingTsExtensions": false,
     "noEmit": false
-  }
+  },
+  // Type-level contract files check the SDK's types and are not part of the published output.
+  "exclude": ["src/**/*.typecheck.ts"]
 }

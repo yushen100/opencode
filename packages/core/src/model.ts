@@ -1,11 +1,14 @@
 import { Model } from "@opencode/schema/model"
 import { Provider } from "./provider.js"
 import type { DeepMutable } from "./schema.js"
-import { Context, Effect, Layer, Stream } from "effect"
+import { Context, Effect, Layer, Schema, Stream } from "effect"
+import { and, desc, isNotNull, isNull } from "drizzle-orm"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Bus } from "./bus.js"
 import { State } from "./state.js"
 import { Location } from "./location.js"
+import { Database } from "./database/database.js"
+import { SessionTable } from "./session/sql.js"
 import { freeze } from "immer"
 import { AISDKNative } from "./aisdk-native.js"
 
@@ -33,6 +36,7 @@ export const mergeCapabilities = (config: Partial<Capabilities>, base: Capabilit
   const fallback = base ?? Capabilities.default()
   return {
     tools: config.tools ?? fallback.tools,
+    freeform: (config.freeform ?? base?.freeform)?.slice(),
     input: [...(config.input ?? fallback.input)],
     output: [...(config.output ?? fallback.output)],
     temperature: config.temperature ?? base?.temperature,
@@ -41,9 +45,20 @@ export const mergeCapabilities = (config: Partial<Capabilities>, base: Capabilit
 
 export const Cost = Model.Cost
 
+export const Type = Model.Type
+export type Type = Model.Type
+
+export const RealtimeAuth = Model.RealtimeAuth
+export type RealtimeAuth = Model.RealtimeAuth
+
+export const Realtime = Model.Realtime
+export type Realtime = Model.Realtime
+
 export const Ref = Model.Ref
 export type Ref = typeof Ref.Type
 
+export const Promotion = Model.Promotion
+export type Promotion = Model.Promotion
 export const Info = Model.Info
 export type Info = Model.Info
 
@@ -74,12 +89,51 @@ export interface Editor {
 export interface Interface extends State.Transformable<Editor> {
   readonly get: (providerID: Provider.ID, modelID: ID) => Effect.Effect<Info | undefined>
   readonly all: () => Effect.Effect<readonly Info[]>
-  readonly available: () => Effect.Effect<readonly Info[]>
+  /** Enabled models of the given types, chat when none are given. Only chat models are offered for sessions. */
+  readonly available: (types?: readonly Model.Type[]) => Effect.Effect<readonly Info[]>
   readonly default: () => Effect.Effect<Info | undefined>
   readonly small: (providerID: Provider.ID) => Effect.Effect<Info | undefined>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Model") {}
+
+export class ResolveRefError extends Schema.TaggedError<ResolveRefError>()("Model.ResolveRefError", {
+  reason: Schema.String,
+}) {
+  override get message() {
+    return this.reason
+  }
+}
+
+/** A model a caller named as "providerID/modelID" or "providerID/modelID#variant", checked to be an available chat model. */
+export const resolveRef = Effect.fn("Model.resolveRef")(function* (models: Interface, input: string) {
+  const ref = yield* Effect.try({
+    try: () => Ref.parse(input),
+    catch: () =>
+      new ResolveRefError({
+        reason: `Invalid model "${input}". Use "providerID/modelID" or "providerID/modelID#variant".`,
+      }),
+  })
+  const model = (yield* models.available()).find((model) => model.providerID === ref.providerID && model.id === ref.id)
+  if (model === undefined) {
+    const other = (yield* models.available(["image", "video", "decision"])).find(
+      (model) => model.providerID === ref.providerID && model.id === ref.id,
+    )
+    return yield* new ResolveRefError({
+      reason: other
+        ? `Model "${ref.providerID}/${ref.id}" is ${other.type === "image" ? "an image" : other.type === "video" ? "a video" : "a decision"} model; subagents need a chat model. Use the models tool to find one.`
+        : `Model "${ref.providerID}/${ref.id}" is not available. Use the models tool to see what is available.`,
+    })
+  }
+  if (ref.variant !== undefined && !model.variants.some((variant) => variant.id === ref.variant))
+    return yield* new ResolveRefError({
+      reason:
+        model.variants.length === 0
+          ? `Model "${ref.providerID}/${ref.id}" has no variants. Omit the variant.`
+          : `Variant "${ref.variant}" is not available for "${ref.providerID}/${ref.id}". Available: ${model.variants.map((variant) => variant.id).join(", ")}.`,
+    })
+  return ref
+})
 
 type Data = {
   models: Map<Provider.ID, ReadonlyMap<ID, Info>>
@@ -92,6 +146,7 @@ const layer = Layer.effect(
     const providers = yield* Provider.Service
     const bus = yield* Bus.Service
     const location = yield* Location.Service
+    const { db } = yield* Database.Service
     const disableFree = ["1", "true"].includes(process.env.OPENCODE_DISABLE_FREE_MODELS?.toLowerCase() ?? "")
     let input: Provider.Snapshot | undefined
     const state: State.Interface<Data, Editor> = State.create<Data, Editor>({
@@ -141,6 +196,7 @@ const layer = Layer.effect(
             model.providerID = providerID
             const provider = input?.records.get(providerID)?.provider
             AISDKNative.rewrite(model, {
+              builtins: Provider.builtinPackages,
               specifier: model.package ?? provider?.package,
               providerID,
               canonical: model.canonical ?? provider?.canonical,
@@ -173,6 +229,7 @@ const layer = Layer.effect(
           data: Data
           all: readonly Info[]
           available: readonly Info[]
+          other: ReadonlyMap<Model.Type, readonly Info[]>
           byProvider: ReadonlyMap<Provider.ID, ReadonlyMap<ID, Info>>
         }
       | undefined
@@ -226,10 +283,32 @@ const layer = Layer.effect(
             byProvider.get(providerID)?.forEach((model, id, models) => {
               if (!model.cost.some((cost) => cost.input > 0)) models.delete(id)
             })
+        // A model's speeds ("gpt-5.5-fast") are offered only while the model is: whatever disabled or removed the
+        // model, such as a workspace's settings, did not name its speeds.
+        byProvider.forEach((models) =>
+          models.forEach((model, id) => {
+            const base = model.experimental?.speed?.base
+            if (base && model.enabled && !models.get(base)?.enabled) models.set(id, { ...model, enabled: false })
+          }),
+        )
+        // Non-chat models (image, decision…) only show up when listed by type, so nothing that
+        // picks or resolves a session model can reach them.
+        const other = new Map<Model.Type, Info[]>()
+        byProvider.forEach((models) =>
+          models.forEach((model, id) => {
+            if ((model.type ?? "chat") === "chat") return
+            models.delete(id)
+            if (model.enabled) other.set(model.type!, [...(other.get(model.type!) ?? []), model])
+          }),
+        )
         const all = Array.from(byProvider.values())
           .flatMap((models) => Array.from(models.values()))
           .sort((left, right) => right.time.released - left.time.released)
-        cached = freeze({ data, all, available: preferFree(all.filter((model) => model.enabled)), byProvider }, true)
+        other.forEach((models) => models.sort((left, right) => right.time.released - left.time.released))
+        cached = freeze(
+          { data, all, available: preferFree(all.filter((model) => model.enabled)), other, byProvider },
+          true,
+        )
         return cached
       }
     })
@@ -267,12 +346,39 @@ const layer = Layer.effect(
         read().pipe(Effect.map((value) => value.byProvider.get(providerID)?.get(modelID))),
       ),
       all: Effect.fn("Model.all")(() => read().pipe(Effect.map((value) => value.all))),
-      available: Effect.fn("Model.available")(() => read().pipe(Effect.map((value) => value.available))),
+      available: Effect.fn("Model.available")((types?: readonly Model.Type[]) =>
+        read().pipe(
+          Effect.map((value) =>
+            types === undefined || types.length === 0
+              ? value.available
+              : [...new Set(types)].flatMap((type) =>
+                  type === "chat" ? value.available : (value.other.get(type) ?? []),
+                ),
+          ),
+        ),
+      ),
       default: Effect.fn("Model.default")(function* () {
         const value = yield* read()
-        const requested = value.data.defaultModel
-        const model = requested && value.byProvider.get(requested.providerID)?.get(requested.modelID)
-        return model?.enabled ? model : value.available.find(supportsText)
+        const enabled = (selected: { providerID: string; modelID: string } | undefined) => {
+          const model =
+            selected && value.byProvider.get(Provider.ID.make(selected.providerID))?.get(ID.make(selected.modelID))
+          return model?.enabled ? model : undefined
+        }
+        const configured = enabled(value.data.defaultModel)
+        if (configured) return configured
+        // Without a configured default, follow the last unarchived top-level Session, across all projects.
+        const recent = yield* db
+          .select({ model: SessionTable.model })
+          .from(SessionTable)
+          .where(and(isNull(SessionTable.parent_id), isNull(SessionTable.time_archived), isNotNull(SessionTable.model)))
+          .orderBy(desc(SessionTable.time_updated))
+          .limit(1)
+          .get()
+          .pipe(Effect.orDie)
+        return (
+          enabled(recent?.model ? { providerID: recent.model.providerID, modelID: recent.model.id } : undefined) ??
+          value.available.find(supportsText)
+        )
       }),
       small: Effect.fn("Model.small")(function* (providerID) {
         const value = yield* read()
@@ -291,14 +397,17 @@ const layer = Layer.effect(
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer, deps: [Provider.node, Bus.node, Location.node] })
+export const node = makeLocationNode({
+  service: Service,
+  layer,
+  deps: [Provider.node, Bus.node, Location.node, Database.node],
+})
 
 // Signed out, only free OpenCode models are enabled. Clients default to the first available model, so keep
 // these free models ahead of each new free launch instead of letting release order pick the default.
 const PREFERRED_FREE = [
   "big-pickle",
   "deepseek-v4.1-flash-free",
-  "glm-5.3-flash-free",
   "muse-spark-1.3-contributor-free",
 ]
 
@@ -316,6 +425,14 @@ export function supportsText(model: Pick<Info, "capabilities">) {
     (model.capabilities.input.length === 0 || model.capabilities.input.some((item) => item.startsWith("text"))) &&
     (model.capabilities.output.length === 0 || model.capabilities.output.some((item) => item.startsWith("text")))
   )
+}
+
+export function supportsAudio(model: Pick<Info, "capabilities">) {
+  return model.capabilities.input.some((item) => item.startsWith("audio"))
+}
+
+export function supportsImage(model: Pick<Info, "capabilities">) {
+  return model.capabilities.input.some((item) => item.startsWith("image"))
 }
 
 export function compatibility(input: unknown): Compatibility | undefined {

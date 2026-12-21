@@ -1,31 +1,15 @@
-import { HttpOptions, ProviderID, type ModelID } from "../schema/index.js"
-import { AuthOptions, type ProviderAuthOption } from "../route/auth-options.js"
 import { SystemOne } from "../protocols/system-one.js"
+import { Provider } from "../provider.js"
 
-export const id = ProviderID.make("typesafe-ai")
-const baseURL = "https://api.typesafe.ai/v1"
+export const typesafeAI = Provider.make({
+  id: "typesafe-ai",
+  baseURL: "https://api.typesafe.ai/v1",
+  auth: Provider.apiKey("TYPESAFE_API_KEY"),
+  metadataKey: "typesafe",
+  // Required for images; text-only requests are unchanged with it.
+  apis: { decision: SystemOne.api.with({ headers: { "TypeSafe-Danger-Zone-Images": "true" } }) },
+})
 
-export type Options = ProviderAuthOption<"optional"> & {
-  readonly baseURL?: string
-  readonly headers?: Record<string, string>
-  readonly http?: HttpOptions.Input
-}
-
-export const configure = (input: Options = {}) => {
-  const route = SystemOne.route.with({
-    provider: id,
-    providerMetadataKey: "typesafe",
-    endpoint: { baseURL: input.baseURL ?? baseURL },
-    auth: AuthOptions.bearer(input, "TYPESAFE_API_KEY"),
-    // Required for images; text-only requests are unchanged with it.
-    headers: { "TypeSafe-Danger-Zone-Images": "true", ...input.headers },
-    http: input.http,
-  })
-  const decision = (modelID: string | ModelID) => route.model({ id: modelID })
-  return { id, decision, configure }
-}
-
-export const provider = configure()
-export const decision = provider.decision
+export type Settings = Provider.SettingsOf<typeof typesafeAI>
 
 export * as TypeSafeAI from "./typesafe-ai.js"
