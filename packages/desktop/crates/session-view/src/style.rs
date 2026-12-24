@@ -459,7 +459,7 @@ fn configure_markdown_offset<S: TimelineHost>(
 }
 
 /// Pre-scanned content hints from `timeline::row_height::TextScan` used to skip redundant
-/// table, session-link, image, and favicon wiring on replies without those constructs.
+/// table, session-link, image, favicon, and diagram wiring on replies without those constructs.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MarkdownHints {
     pub(crate) has_pipe: bool,
@@ -467,6 +467,7 @@ pub(crate) struct MarkdownHints {
     pub(crate) has_link: bool,
     pub(crate) has_ses_raw: bool,
     pub(crate) has_fence: bool,
+    pub(crate) has_mermaid: bool,
 }
 
 /// Like [`markdown_styled`], with explicit code-block wrapping preference and per-block overrides.
@@ -687,7 +688,9 @@ fn markdown_plugin_inner(
         0,
     );
     let md = wire_on_link(md);
-    outline::finish_markdown_el(p, md, a.src, false, 0.0, None, None)
+    // `finish_markdown_el` clears `selection_group` for timeline callers; plugin markdown (`/btw`)
+    // sits outside `timeline/chrome.rs`'s group, so give it its own or a drag stops at one block.
+    outline::finish_markdown_el(p, md, a.src, false, 0.0, None, None).selection_group(a.selectable)
 }
 
 /// Renders plugin-supplied Markdown with configurable `selectable`, highlights, native Mermaid
