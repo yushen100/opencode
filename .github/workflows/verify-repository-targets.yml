@@ -1,0 +1,60 @@
+name: Verify repository targets
+on: workflow_dispatch
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - name: Verify cleanup targets without writes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bun script/github/close-prs.ts --dry-run | tee "$RUNNER_TEMP/pr.log"
+          grep -F "DRY RUN: PR cleanup for $GITHUB_REPOSITORY" "$RUNNER_TEMP/pr.log"
+          bun script/github/close-issues.ts --dry-run | tee "$RUNNER_TEMP/issue.log"
+          grep -F "[dry-run] Issue cleanup for $GITHUB_REPOSITORY" "$RUNNER_TEMP/issue.log"
+          if bun script/github/close-prs.ts --dry-run --repo other/example > "$RUNNER_TEMP/rejected" 2>&1; then exit 1; fi
+          grep -F 'Repository must match GITHUB_REPOSITORY' "$RUNNER_TEMP/rejected"
+      - name: Verify release destinations with fake commands
+        run: |
+          set -euo pipefail
+          export OPENCODE_VERSION=0.0.0 RELEASE_TAG_KEY=fake GH_TOKEN=fake OPENCODE_DRY_RUN=false
+          export trace="$RUNNER_TEMP/targets"
+          git() { echo "git $*" >> "$trace"; }
+          skopeo() { echo "skopeo $*" >> "$trace"; if [[ $1 == inspect ]]; then echo '{}'; fi; }
+          export -f git skopeo
+          cd "$RUNNER_TEMP"
+          echo '{}' > package.json
+          bash "$GITHUB_WORKSPACE/.github/release/tag-release.sh"
+          bash "$GITHUB_WORKSPACE/.github/release/publish-docker.sh" .
+          grep -Fx "git remote set-url origin git@github.com:$GITHUB_REPOSITORY.git" "$trace"
+          grep -F "docker://ghcr.io/${GITHUB_REPOSITORY,,}:0.0.0" "$trace"
+      - name: Verify site API destinations with mocked requests
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/probe.ts" <<'EOF'
+          globalThis.fetch = async (url) => {
+            const target = new URL(String(url))
+            const base = "/repos/" + process.env.GITHUB_REPOSITORY
+            console.log(target.origin + target.pathname)
+            process.exit(target.origin === "https://api.github.com" &&
+              (target.pathname === base || target.pathname.startsWith(base + "/")) ? 42 : 1)
+          }
+          EOF
+          echo '{"opencodeVersion":"1.0.0"}' > "$RUNNER_TEMP/manifest.json"
+          for script in check-assets contributor-faces github-snapshot; do
+            args=()
+            if [[ $script == check-assets ]]; then args+=(--manifest "$RUNNER_TEMP/manifest.json"); fi
+            code=0
+            bun --preload "$RUNNER_TEMP/probe.ts" "services/site/script/$script.ts" "${args[@]}" || code=$?
+            test "$code" = 42
+          done

@@ -6,6 +6,7 @@
 
 tag="v$OPENCODE_VERSION"
 if ! dry_run; then
+  repo=$(release_repo)
   umask 077
   ssh_dir=$(mktemp -d)
   trap 'rm -rf "$ssh_dir"' EXIT
@@ -13,7 +14,7 @@ if ! dry_run; then
   unset RELEASE_TAG_KEY
   echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
   export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
-  git remote set-url origin git@github.com:anomalyco/opencode.git
+  git remote set-url origin "git@github.com:${repo}.git"
 fi
 # @opencode/pty is versioned separately, by process-daemon-v<version> tags.
 git ls-files -z -- '*package.json' bun.lock ':!packages/process-daemon/**' ':!packages/desktop/**' | xargs -0 sed -i -E "s/\"version\": \"[^\"]+\"/\"version\": \"$OPENCODE_VERSION\"/g"

@@ -19,6 +19,12 @@ die() {
   exit 1
 }
 
+release_repo() {
+  [[ "${GITHUB_REPOSITORY:-}" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ ]] || die "Invalid GITHUB_REPOSITORY"
+  case "$GITHUB_REPOSITORY" in */.|*/..) die "Invalid repository name" ;; esac
+  printf '%s' "$GITHUB_REPOSITORY"
+}
+
 dry_run() {
   [ "${OPENCODE_DRY_RUN:-false}" = true ]
 }
