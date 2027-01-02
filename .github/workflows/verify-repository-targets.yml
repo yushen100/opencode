@@ -23,13 +23,16 @@ jobs:
           bun script/github/close-issues.ts --dry-run | tee "$RUNNER_TEMP/issue.log"
           grep -F "[dry-run] Issue cleanup for $GITHUB_REPOSITORY" "$RUNNER_TEMP/issue.log"
           if bun script/github/close-prs.ts --dry-run --repo other/example > "$RUNNER_TEMP/rejected" 2>&1; then exit 1; fi
-          grep -F 'Repository must match GITHUB_REPOSITORY' "$RUNNER_TEMP/rejected"
+          grep -Fq 'Repository must match GITHUB_REPOSITORY' "$RUNNER_TEMP/rejected"
       - name: Verify release destinations with fake commands
         run: |
           set -euo pipefail
           export OPENCODE_VERSION=0.0.0 RELEASE_TAG_KEY=fake GH_TOKEN=fake OPENCODE_DRY_RUN=false
           export trace="$RUNNER_TEMP/targets"
-          git() { echo "git $*" >> "$trace"; }
+          git() {
+            echo "git $*" >> "$trace"
+            if [[ $1 == ls-files ]]; then printf 'package.json\0'; fi
+          }
           skopeo() { echo "skopeo $*" >> "$trace"; if [[ $1 == inspect ]]; then echo '{}'; fi; }
           export -f git skopeo
           cd "$RUNNER_TEMP"
