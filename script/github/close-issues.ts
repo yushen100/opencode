@@ -2,7 +2,6 @@
 
 import { parseArgs } from "util"
 
-const repo = "anomalyco/opencode"
 const days = 60
 const eligibleLabels = new Set(["triaging", "needs info"])
 const msg = `Closing this issue because it has been waiting for more information with no activity for ${days} days. If this still happens and you can share the requested details, please open a new issue.`
@@ -98,7 +97,13 @@ async function main() {
     process.exit(1)
   }
 
+  const repo = process.env.GITHUB_REPOSITORY
+  if (!repo || !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) {
+    throw new Error("GITHUB_REPOSITORY 必须为 owner/repo")
+  }
+
   const dryRun = values["dry-run"]
+  console.log(`${dryRun ? "[dry-run]" : "[execute]"} Issue cleanup for ${repo}`)
   const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000)
   const teamMembers = new Set(
     (await Bun.file(new URL("../../.github/TEAM_MEMBERS", import.meta.url)).text())
